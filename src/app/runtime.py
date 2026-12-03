@@ -344,7 +344,7 @@ def handle_line(comm, line):
 
 
 def poll(comm):
-    """Read and act on everything one interface has buffered."""
+    """Read and act on everything one interface has buffered. True if anything arrived."""
     lines = comm.read_lines(MAX_LINES_PER_POLL)
     for line in lines:
         session = framed_session(comm)
@@ -355,6 +355,7 @@ def poll(comm):
         finally:
             if session is not None:
                 session.flush()
+    return bool(lines)
 
 
 def send_color_if_due():
@@ -384,13 +385,25 @@ def send_color_if_due():
 ensure_ble_configured()
 log("boot", "ready", level=1)
 
+# Idles for IDLE_SLEEP_MS on a pass that did nothing. Spinning flat out kept
+# this core allocating nonstop against a user program on the other core,
+# which shares the heap and its garbage collector, and Bluetooth stopped
+# answering after a long run. The 4KB UART buffer holds about four seconds at
+# 9600 baud, so a millisecond's sleep cannot lose input.
+IDLE_SLEEP_MS = 1
+
 while True:
     try:
-        flush_outgoing_messages()
+        busy = flush_outgoing_messages()
 
         for comm in communications:
-            poll(comm)
+            if poll(comm):
+                busy = True
 
         send_color_if_due()
     except Exception as error:
         log_error("runtime", error)
+        busy = False
+
+    if not busy:
+        time.sleep_ms(IDLE_SLEEP_MS)

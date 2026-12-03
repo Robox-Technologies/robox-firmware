@@ -51,6 +51,11 @@ def queue_outgoing_message(comm, message_type, content):
 
 
 def flush_outgoing_messages():
+    # Unlocked peek: the main loop calls this every pass, and an empty queue
+    # needs no lock or scan. A message queued just after is sent next pass.
+    if not outgoing_messages and not debug_messages:
+        return False
+
     pending = None
 
     queue_lock.acquire()

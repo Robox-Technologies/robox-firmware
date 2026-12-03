@@ -346,6 +346,26 @@ class TestModuleChatter(unittest.TestCase):
         self.assertEqual(usb.decode_errors, 1)
 
 
+class TestIdleLoop(unittest.TestCase):
+    """The main loop only sleeps on a pass that had nothing to do."""
+
+    def test_poll_reports_whether_anything_arrived(self):
+        ns = load_firmware()
+        ble = ns["ble"]
+        drain(ns)
+
+        self.assertFalse(ns["poll"](ble))
+
+        ble.uart.feed(command_frame("firmware_check"))
+        self.assertTrue(ns["poll"](ble))
+
+    def test_flush_on_an_empty_queue_sends_nothing(self):
+        ns = load_firmware()
+        drain(ns)
+
+        self.assertFalse(ns["communication"].flush_outgoing_messages())
+
+
 class TestInterfaceClaim(unittest.TestCase):
     def test_a_second_interface_takes_the_board_over(self):
         ns = load_firmware()
