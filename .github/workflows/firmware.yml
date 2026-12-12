@@ -35,6 +35,7 @@ jobs:
         run: python3 -m pip install --user -r requirements-dev.txt
 
       - name: Run the offline test suite
+        timeout-minutes: 10
         run: ./tools/run-tests
 
       - name: Set up Docker Buildx
@@ -71,7 +72,11 @@ jobs:
       - name: Also name the artifact after the firmware version
         id: version
         run: |
-          version="$(grep -oE 'CURRENT_FIRMWARE_VERSION = "[^"]+"' src/main.py | sed -E 's/.*"([^"]+)"/\1/')"
+          version="$(grep -oE '^FIRMWARE_VERSION = "[^"]+"' src/build_info.py | sed -E 's/.*"([^"]+)"/\1/')"
+          if [ -z "$version" ]; then
+            echo "::error::Could not read FIRMWARE_VERSION from src/build_info.py"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           cp latest.uf2 "robox-${version}.uf2"
 
