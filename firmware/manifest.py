@@ -18,7 +18,7 @@
 #
 # Used via:
 #   make BOARD=RPI_PICO FROZEN_MANIFEST=<repo>/firmware/manifest.py
-# (see ./tools/pico fw-build). Relative paths below resolve against this
+# (see ./tools/robox firmware build). Relative paths below resolve against this
 # file's own directory -- see manifestfile.py's include(), which os.chdir()s
 # there before exec'ing a manifest.
 
@@ -32,14 +32,17 @@ freeze(
     (
         "main.py",
         "roboxlib.py",
-        "communication.py",
-        "framed.py",
-        "protocol.py",
-        "colors.py",
-        "calibration.py",
-        "matrix.py",
     ),
 )
+
+freeze("../src", "protocol")
+freeze("../src", "hardware")
+freeze("../src", "communication")
+freeze("../src", "framed")
+freeze("../src", "colors")
+freeze("../src", "app")
+freeze("../src", "debug")
+freeze("../build/generated", "build_info.py")
 
 # A string `script` that names a directory inside `path` freezes it as a
 # package (picozero/__init__.py, picozero/picozero.py) -- passing the two

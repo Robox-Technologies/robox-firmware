@@ -5,8 +5,10 @@ loop. Run with: ./tools/run-tests
 """
 
 import json
+import importlib
 import os
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -16,7 +18,7 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
 import protocol as p  # noqa: E402
-import calibration as _cal  # noqa: E402
+from colors import calibration as _cal  # noqa: E402
 from colors import STANDARD_COLORS, closest_color_name  # noqa: E402
 
 
@@ -64,6 +66,9 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
         def off(self):
             pass
 
+        def toggle(self):
+            pass
+
     machine.Pin = Pin
     machine.UART = FakeUart
     machine.resets = 0
@@ -82,6 +87,18 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
     clock.ticks_ms = lambda: int(time.monotonic() * 1000)
     clock.ticks_add = lambda ticks, delta: ticks + delta
     clock.ticks_diff = lambda later, earlier: later - earlier
+    clock.sleep_ms = lambda ms: None
+
+    # BOOTSEL, read through rp2.bootsel_button(). Tests set rp2._pressed.
+    rp2 = types.ModuleType("rp2")
+    rp2._pressed = False
+    rp2.reads = 0
+
+    def bootsel_button():
+        rp2.reads += 1
+        return int(rp2._pressed)
+
+    rp2.bootsel_button = bootsel_button
 
     roboxlib = types.ModuleType("roboxlib")
     roboxlib.ColorSensor = color_sensor_cls
@@ -116,7 +133,16 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
     roboxlib.save_motor_swap = save_motor_swap
 
     roboxlib.DEFAULT_BLE_NAME = "Robox"
-    roboxlib.ble_configured_state = [False]
+    roboxlib.ble_name_state = [roboxlib.DEFAULT_BLE_NAME]
+    # Firmware startup must not enter the real module-provisioning retry loop
+    # for every test. Provisioning tests opt back into the unconfigured state.
+    roboxlib.ble_configured_state = [True]
+
+    def load_ble_name():
+        return roboxlib.ble_name_state[0]
+
+    def save_ble_name(name):
+        roboxlib.ble_name_state[0] = name
 
     def load_ble_configured():
         return roboxlib.ble_configured_state[0]
@@ -124,6 +150,8 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
     def save_ble_configured(value):
         roboxlib.ble_configured_state[0] = bool(value)
 
+    roboxlib.load_ble_name = load_ble_name
+    roboxlib.save_ble_name = save_ble_name
     roboxlib.load_ble_configured = load_ble_configured
     roboxlib.save_ble_configured = save_ble_configured
 
@@ -151,6 +179,9 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
         def stop_motors(self):
             self.run_motors(0, 0)
 
+        def cut_power(self):
+            roboxlib.motor_runs.append("cut")
+
     roboxlib.Motors = FakeMotors
 
     def color_calibration_status(sensor):
@@ -170,8 +201,9 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
 
     saved = {
         name: sys.modules.get(name)
-        for name in ("machine", "roboxlib", "time")
+        for name in ("machine", "roboxlib", "time", "rp2")
     }
+    sys.modules["rp2"] = rp2
     sys.modules["machine"] = machine
     sys.modules["roboxlib"] = roboxlib
     sys.modules["time"] = clock
@@ -183,9 +215,25 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
 
     try:
         import communication
+        bluetooth_module = importlib.import_module("communication.bluetooth")
+        queue_module = importlib.import_module("communication.queue")
+        usb_module = importlib.import_module("communication.usb")
+        queue_module.outgoing_messages.clear()
+        queue_module.debug_messages.clear()
+        queue_module.dropped_message_count = 0
+        queue_module.unreported_drops.clear()
 
-        source = open(os.path.join(SRC, "main.py")).read()
-        body = source.split("# ----------------------\n# Main loop")[0]
+        # Keep the fixture's old convenience handles while tests migrate to
+        # the split communication modules.
+        communication.bluetooth = bluetooth_module
+        communication.queue = queue_module
+        communication.time = queue_module.time
+        communication.sys = usb_module.sys
+        communication.outgoing_messages = queue_module.outgoing_messages
+
+        with open(os.path.join(SRC, "app", "runtime.py")) as source_file:
+            source = source_file.read()
+        body = source.split("\nensure_ble_configured()\n", 1)[0]
 
         ns = {"__name__": "__main__"}
         exec(compile(body, "main.py", "exec"), ns)
@@ -197,6 +245,7 @@ def load_firmware(color_sensor_cls=RaisingColorSensor):
                 sys.modules[name] = module
 
     ns["machine"] = machine
+    ns["rp2"] = rp2
     ns["communication"] = communication
     ns["roboxlib"] = roboxlib
 
@@ -317,6 +366,26 @@ class TestModuleChatter(unittest.TestCase):
         self.assertEqual(usb.decode_errors, 1)
 
 
+class TestIdleLoop(unittest.TestCase):
+    """The main loop only sleeps on a pass that had nothing to do."""
+
+    def test_poll_reports_whether_anything_arrived(self):
+        ns = load_firmware()
+        ble = ns["ble"]
+        drain(ns)
+
+        self.assertFalse(ns["poll"](ble))
+
+        ble.uart.feed(command_frame("firmware_check"))
+        self.assertTrue(ns["poll"](ble))
+
+    def test_flush_on_an_empty_queue_sends_nothing(self):
+        ns = load_firmware()
+        drain(ns)
+
+        self.assertFalse(ns["communication"].flush_outgoing_messages())
+
+
 class TestInterfaceClaim(unittest.TestCase):
     def test_a_second_interface_takes_the_board_over(self):
         ns = load_firmware()
@@ -370,7 +439,7 @@ class TestProvisioning(unittest.TestCase):
     def test_configure_reports_what_the_module_refused(self):
         ns = load_firmware()
         ble, comms = ns["ble"], ns["communication"]
-        comms.time.sleep = lambda _seconds: None
+        comms.bluetooth.time.sleep = lambda _seconds: None
 
         # This module answers ERROR to plenty of commands, and a refusal is
         # otherwise indistinguishable from a setting that took.
@@ -399,7 +468,7 @@ class TestProvisioning(unittest.TestCase):
     def test_configure_passes_when_the_module_takes_everything(self):
         ns = load_firmware()
         ble, comms = ns["ble"], ns["communication"]
-        comms.time.sleep = lambda _seconds: None
+        comms.bluetooth.time.sleep = lambda _seconds: None
 
         def answer(data):
             ble.uart.written.append(data)
@@ -408,6 +477,43 @@ class TestProvisioning(unittest.TestCase):
         ble.uart.write = answer
 
         self.assertTrue(ble.configure("Robox20"))
+
+
+class TestRenameMethod(unittest.TestCase):
+    """BluetoothCommunuication.rename() -- the lightweight path used after
+    the one-time configure(), which never re-sends AT+UUID/AT+CHAR. See
+    configure()'s docstring: doing so on a module that already holds those
+    values is destructive on real hardware, not just redundant."""
+
+    def test_rename_only_touches_name_and_reset(self):
+        ns = load_firmware()
+        ble, comms = ns["ble"], ns["communication"]
+        comms.bluetooth.time.sleep = lambda _seconds: None
+
+        def answer(data):
+            ble.uart.written.append(data)
+            ble.uart.feed(b"OK\r\n")
+
+        ble.uart.write = answer
+
+        self.assertTrue(ble.rename("Ella"))
+        self.assertEqual(
+            [w.decode().strip() for w in ble.uart.written],
+            ["AT", "AT+NAMEElla", "AT+RESET", "AT"],
+        )
+
+    def test_rename_reports_what_the_module_refused(self):
+        ns = load_firmware()
+        ble, comms = ns["ble"], ns["communication"]
+        comms.bluetooth.time.sleep = lambda _seconds: None
+
+        def answer(data):
+            ble.uart.written.append(data)
+            ble.uart.feed(b"ERROR\r\n")
+
+        ble.uart.write = answer
+
+        self.assertFalse(ble.rename("Ella"))
 
 
 class TestSelfConfiguring(unittest.TestCase):
@@ -422,7 +528,8 @@ class TestSelfConfiguring(unittest.TestCase):
     def test_configures_once_when_never_configured(self):
         ns = load_firmware()
         ble, comms, roboxlib = ns["ble"], ns["communication"], ns["roboxlib"]
-        comms.time.sleep = lambda _seconds: None
+        roboxlib.ble_configured_state[0] = False
+        comms.bluetooth.time.sleep = lambda _seconds: None
 
         def answer(data):
             ble.uart.written.append(data)
@@ -455,7 +562,8 @@ class TestSelfConfiguring(unittest.TestCase):
     def test_leaves_the_flag_unset_when_the_module_refuses(self):
         ns = load_firmware()
         ble, comms, roboxlib = ns["ble"], ns["communication"], ns["roboxlib"]
-        comms.time.sleep = lambda _seconds: None
+        roboxlib.ble_configured_state[0] = False
+        comms.bluetooth.time.sleep = lambda _seconds: None
 
         def answer(data):
             ble.uart.written.append(data)
@@ -465,6 +573,62 @@ class TestSelfConfiguring(unittest.TestCase):
 
         self.assertFalse(ns["ensure_ble_configured"]())
         self.assertFalse(roboxlib.ble_configured_state[0])
+
+
+class TestRenameDevice(unittest.TestCase):
+    def test_rename_reprovisions_the_module_and_persists_the_name(self):
+        ns = load_firmware()
+        ble, comms, roboxlib = ns["ble"], ns["communication"], ns["roboxlib"]
+        comms.bluetooth.time.sleep = lambda _seconds: None
+
+        drain(ns)
+
+        def answer(data):
+            ble.uart.written.append(data)
+            ble.uart.feed(b"OK\r\n")
+
+        ble.uart.write = answer
+
+        ns["dispatch_command"](ble, "rename_device_MyRobot")
+        drain(ns)
+
+        self.assertEqual(roboxlib.ble_name_state[0], "MyRobot")
+        self.assertEqual(
+            [
+                w.decode().strip()
+                for w in ble.uart.written
+                if not w.startswith(bytes([p.SOH]))
+            ],
+            ["AT", "AT+NAMEMyRobot", "AT+RESET", "AT"],
+        )
+        self.assertEqual(
+            [r["type"] for r in replies(ble)],
+            ["connect", "renaming", "renamed"],
+        )
+        self.assertEqual(
+            [r["message"] for r in replies(ble) if r["type"] == "renamed"],
+            ["MyRobot"],
+        )
+
+    def test_rename_reports_an_error_when_the_module_refuses(self):
+        ns = load_firmware()
+        ble, comms, roboxlib = ns["ble"], ns["communication"], ns["roboxlib"]
+        comms.bluetooth.time.sleep = lambda _seconds: None
+        drain(ns)
+
+        def answer(data):
+            ble.uart.written.append(data)
+            ble.uart.feed(b"ERROR\r\n")
+
+        ble.uart.write = answer
+
+        ns["dispatch_command"](ble, "rename_device_MyRobot")
+        drain(ns)
+
+        self.assertEqual(roboxlib.ble_name_state[0], roboxlib.DEFAULT_BLE_NAME)
+        self.assertEqual(
+            [r["type"] for r in replies(ble)], ["connect", "renaming", "error"]
+        )
 
 
 class TestCommandGating(unittest.TestCase):
@@ -478,6 +642,46 @@ class TestCommandGating(unittest.TestCase):
         self.assertEqual(
             [r["message"] for r in replies(ble) if r["type"] == "error"],
             ["Upload did not verify, refusing to run it"],
+        )
+
+    def test_existing_program_can_be_verified_after_restart(self):
+        ns = load_firmware()
+        ble = ns["ble"]
+        program = b"print('persisted')\n"
+        expected_crc = p.program_checksum(program.decode())
+
+        with tempfile.NamedTemporaryFile() as stored:
+            stored.write(program)
+            stored.flush()
+            ns["framed_sessions"][ble] = ns["FramedSession"](ble, stored.name)
+
+            ns["dispatch_command"](
+                ble, "verify_program_%08x" % expected_crc
+            )
+            drain(ns)
+
+        self.assertTrue(ns["framed_sessions"][ble].verified)
+        self.assertEqual(
+            [r["message"] for r in replies(ble) if r["type"] == "verified"],
+            [{"ok": True}],
+        )
+
+    def test_existing_program_with_different_checksum_stays_unverified(self):
+        ns = load_firmware()
+        ble = ns["ble"]
+
+        with tempfile.NamedTemporaryFile() as stored:
+            stored.write(b"print('persisted')\n")
+            stored.flush()
+            ns["framed_sessions"][ble] = ns["FramedSession"](ble, stored.name)
+
+            ns["dispatch_command"](ble, "verify_program_00000000")
+            drain(ns)
+
+        self.assertFalse(ns["framed_sessions"][ble].verified)
+        self.assertEqual(
+            [r["message"] for r in replies(ble) if r["type"] == "verified"],
+            [{"ok": False}],
         )
 
     def test_program_text_spelling_a_command_is_not_executed(self):
@@ -1093,7 +1297,7 @@ class TestOutgoingLoss(unittest.TestCase):
             [r["message"] for r in replies(usb) if r["type"] == "console"],
             [str(number) for number in range(1, 101)],
         )
-        self.assertEqual(comms.dropped_message_count, 0)
+        self.assertEqual(comms.queue.dropped_message_count, 0)
 
     def test_the_draining_thread_never_waits_for_room(self):
         """The main loop cannot wait on a queue only it can empty."""
@@ -1123,7 +1327,7 @@ class TestOutgoingLoss(unittest.TestCase):
         drain(ns)
 
         sent = [r["message"] for r in replies(usb) if r["type"] == "console"]
-        self.assertEqual(sent[0], comms.DROP_NOTICE % overrun)
+        self.assertEqual(sent[0], comms.queue.DROP_NOTICE % overrun)
         self.assertEqual(
             sent[1:],
             [
@@ -1137,3 +1341,199 @@ class TestOutgoingLoss(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopLoop(Exception):
+    """Raised by a test's fake machine.reset to leave a never-returning loop."""
+
+
+class TestBootselButton(unittest.TestCase):
+    """Holding BOOTSEL starts the stored program; holding it again stops it."""
+
+    def setUp(self):
+        self.ns = load_firmware()
+        self.rp2 = self.ns["rp2"]
+        self.started = []
+        self.loops = []
+
+        fake_thread = types.SimpleNamespace(
+            start_new_thread=lambda fn, args: self.started.append((fn, args))
+        )
+        self.ns["_thread"] = fake_thread
+        self.ns["standalone_loop"] = lambda: self.loops.append(True)
+
+        self.program = tempfile.NamedTemporaryFile(suffix=".py")
+        self.program.write(b"print('hi')\n")
+        self.program.flush()
+        self.ns["PROGRAM_FILENAME"] = self.program.name
+
+        # A private clock: the stub time module is shared with the
+        # communication modules, whose pacing needs real time to pass.
+        self.clock = [10_000]
+        self.ns["time"] = types.SimpleNamespace(
+            ticks_ms=lambda: self.clock[0],
+            ticks_diff=lambda later, earlier: later - earlier,
+            sleep_ms=lambda ms: None,
+        )
+
+    def tearDown(self):
+        self.program.close()
+
+    def read(self, pressed):
+        """One read of the button, as the main loop would do it."""
+        self.rp2._pressed = pressed
+        self.clock[0] += self.ns["BOOTSEL_POLL_MS"]
+        self.ns["poll_bootsel"]()
+
+    def hold(self, reads):
+        for _ in range(reads):
+            self.read(True)
+
+    def arm(self):
+        """The button starts disarmed, so let go of it once first."""
+        self.read(False)
+
+    def test_a_hold_starts_the_stored_program_without_communication(self):
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+
+        self.assertEqual(len(self.started), 1)
+        _, args = self.started[0]
+        self.assertIsInstance(args[0], self.ns["NullCommunication"])
+        self.assertTrue(self.ns["program_running"])
+        self.assertEqual(self.loops, [True])
+
+    def test_it_starts_even_while_a_client_is_connected(self):
+        self.ns["dispatch_command"](self.ns["ble"], "firmware_check")
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+
+        self.assertEqual(len(self.started), 1)
+
+    def test_a_short_press_does_nothing(self):
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"] - 1)
+        self.read(False)
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"] - 1)
+
+        self.assertEqual(self.started, [])
+
+    def test_holding_on_fires_once_and_rearms_only_after_release(self):
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"] * 4)
+        self.assertEqual(len(self.started), 1)
+
+        self.ns["program_running"] = False
+        self.read(False)
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_button_held_through_boot_does_nothing_until_released(self):
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"] * 2)
+
+        self.assertEqual(self.started, [])
+
+    def test_the_button_is_read_only_every_poll_interval(self):
+        self.arm()
+        before = self.rp2.reads
+        for _ in range(50):
+            self.ns["poll_bootsel"]()
+
+        self.assertEqual(self.rp2.reads, before)
+
+    def test_no_stored_program_refuses(self):
+        self.ns["PROGRAM_FILENAME"] = self.program.name + ".missing"
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+
+        self.assertEqual(self.started, [])
+        self.assertFalse(self.ns["program_running"])
+
+    def test_a_hold_during_an_upload_refuses(self):
+        ble = self.ns["ble"]
+        self.ns["framed_session"](ble).out_file = object()
+        self.arm()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+
+        self.assertEqual(self.started, [])
+        self.assertFalse(self.ns["program_running"])
+
+    def test_a_hold_stops_a_program_the_app_started(self):
+        self.ns["program_running"] = True
+        motor_runs = self.ns["roboxlib"].motor_runs
+        # Letting go is what lets the reset through.
+        self.ns["time"].sleep_ms = lambda ms: setattr(self.rp2, "_pressed", False)
+        self.arm()
+        motor_runs.clear()
+        self.hold(self.ns["BOOTSEL_HOLD_POLLS"])
+
+        self.assertEqual(self.started, [])
+        self.assertEqual(motor_runs, [(0, 0), "cut"])
+        self.assertEqual(self.ns["machine"].resets, 1)
+
+
+class TestStandaloneLoop(unittest.TestCase):
+    """While a button-started program runs, only the button is watched."""
+
+    def setUp(self):
+        self.ns = load_firmware()
+        self.rp2 = self.ns["rp2"]
+        self.events = []
+        motors = self.ns["motors"]
+        motors.stop_motors = lambda: self.events.append("stop_motors")
+        motors.cut_power = lambda: self.events.append("cut_power")
+
+        def reset():
+            self.events.append("reset")
+            raise StopLoop()
+
+        self.ns["machine"].reset = reset
+
+        def no_reading(*args, **kwargs):
+            raise AssertionError("standalone mode must not read a link")
+
+        for comm in self.ns["communications"]:
+            comm.read_lines = no_reading
+        self.ns["flush_outgoing_messages"] = no_reading
+
+        self.ns["program_running"] = True
+        self.ns["bootsel_armed"] = True
+
+    def run_loop(self, presses):
+        """Run the loop with the button reading each value in turn."""
+        readings = list(presses)
+
+        def bootsel_button():
+            pressed = readings.pop(0) if readings else False
+            self.events.append("down" if pressed else "up")
+            return int(pressed)
+
+        self.rp2.bootsel_button = bootsel_button
+        with self.assertRaises(StopLoop):
+            self.ns["standalone_loop"]()
+
+    def test_a_hold_cuts_the_motors_and_resets_once_let_go(self):
+        self.run_loop([False, True, True, True, True, True, False])
+
+        self.assertEqual(
+            self.events,
+            ["up", "down", "down", "down", "stop_motors", "cut_power",
+             "down", "down", "up", "reset"],
+            "a reset with BOOTSEL held boots into USB flashing mode",
+        )
+
+    def test_the_press_that_started_it_does_not_stop_it(self):
+        self.ns["bootsel_armed"] = False
+        holds = self.ns["BOOTSEL_HOLD_POLLS"]
+        self.run_loop([True] * holds * 2 + [False] + [True] * holds)
+
+        self.assertEqual(self.events.count("stop_motors"), 1)
+        self.assertEqual(self.events[-2:], ["up", "reset"])
+
+    def test_the_program_returning_does_not_stop_the_robot(self):
+        """Website programs start the motors and return at once."""
+        self.ns["program_running"] = False
+        holds = self.ns["BOOTSEL_HOLD_POLLS"]
+        self.run_loop([False] * 20 + [True] * holds)
+
+        self.assertEqual(self.events.index("stop_motors"), 20 + holds)
